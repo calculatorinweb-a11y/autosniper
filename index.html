@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="AutoSniper">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<title>AutoSniper</title>
+<style>
+:root { color-scheme: light dark; --inkt: #122333; --vlak: #fff; --grond: #F2F4F7; --zacht: #56616d; }
+@media (prefers-color-scheme: dark) { :root { --inkt: #EEF2F6; --vlak: #1b2835; --grond: #0f1a25; --zacht: #a9b4c0; } }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--grond); color: var(--inkt); font: 17px/1.5 -apple-system, system-ui, sans-serif; padding: 24px; }
+main { width: 100%; max-width: 420px; background: var(--vlak); border-radius: 14px; padding: 24px; }
+img { width: 64px; height: 64px; border-radius: 14px; display: block; }
+h1 { font-size: 23px; line-height: 1.25; margin: 14px 0 6px; } p { margin: 0 0 12px; color: var(--zacht); } ol { margin: 0 0 16px; padding-left: 22px; } li { margin-bottom: 8px; }
+button { width: 100%; min-height: 48px; border: 0; border-radius: 10px; font: inherit; font-weight: 600; background: #FFCB27; color: #122333; margin-top: 8px; }
+button.stil { background: transparent; color: var(--inkt); border: 1px solid currentColor; }
+input { width: 100%; min-height: 48px; font: inherit; padding: 0 12px; border-radius: 10px; border: 1px solid var(--zacht); background: transparent; color: inherit; }
+</style>
+</head>
+<body>
+<main id="m" aria-live="polite"><img src="icon-180.png" alt=""><h1>AutoSniper</h1><p>Verbinden met je laptop…</p></main>
+<script>
+(() => {
+  const main = document.getElementById("m");
+  const wie = location.hostname.split(".")[0], repo = location.pathname.split("/")[1] || "";
+  const bewaar = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+  const lees = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+  const app = navigator.standalone === true || matchMedia("(display-mode: standalone)").matches;
+  const uitHash = (location.hash.match(/k=([\w-]{20,})/) || [])[1];
+  if (uitHash) bewaar("as_sleutel", uitHash);
+  let sleutel = uitHash || lees("as_sleutel");
+  const toon = (html) => { main.innerHTML = '<img src="icon-180.png" alt="">' + html; };
+  const op = (id, f) => { document.getElementById(id).onclick = f; };
+
+  // ---- de versleutelde link openen (alleen met jouw sleutel) ----
+  const b64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  const plak = (...d) => { const u = new Uint8Array(d.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of d) { u.set(x, i); i += x.length; } return u; };
+  const hmac = async (k, d) => new Uint8Array(await crypto.subtle.sign("HMAC",
+    await crypto.subtle.importKey("raw", k, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]), d));
+  async function ontsleutel(tekst) {
+    const t = new TextEncoder(), k = b64(sleutel), ruw = b64(tekst.trim());
+    const nonce = ruw.slice(0, 16), tag = ruw.slice(16, 48), dicht = ruw.slice(48);
+    const echt = await hmac(await hmac(k, t.encode("mac")), plak(nonce, dicht));
+    let af = 0; for (let i = 0; i < 32; i++) af |= echt[i] ^ tag[i];
+    if (af) throw new Error("sleutel");
+    const enc = await hmac(k, t.encode("enc")), uit = new Uint8Array(dicht.length);
+    for (let i = 0; i * 32 < dicht.length; i++) {
+      const blok = await hmac(enc, plak(nonce, new Uint8Array([i >> 24, i >> 16, i >> 8, i])));
+      for (let j = 0; j < 32 && i * 32 + j < dicht.length; j++) uit[i * 32 + j] = dicht[i * 32 + j] ^ blok[j];
+    }
+    return JSON.parse(new TextDecoder().decode(uit));
+  }
+  async function zoekLink() {
+    for (const [u, h] of [[`https://api.github.com/repos/${wie}/${repo}/contents/link.txt`, { Accept: "application/vnd.github.raw+json" }],
+                          [`https://raw.githubusercontent.com/${wie}/${repo}/main/link.txt?t=${Date.now()}`, {}]]) {
+      let tekst;
+      try { const r = await echteFetch(u, { headers: h, cache: "no-store" }); if (!r.ok) continue; tekst = await r.text(); } catch { continue; }
+      const info = await ontsleutel(tekst);
+      if (!/^https:\/\/[a-z0-9.-]+$/i.test(info.url)) throw new Error("sleutel");
+      return info;
+    }
+    return null;
+  }
+
+  // ---- de app zelf komt van je laptop en praat rechtstreeks met je laptop ----
+  const echteFetch = window.fetch.bind(window);
+  let basis = lees("as_basis"), laatst = 0;
+  const gebruik = (i) => { basis = i.url; bewaar("as_basis", i.url); bewaar("code", i.code); };
+  async function vernieuw() {
+    if (Date.now() - laatst < 15000) return false;
+    laatst = Date.now();
+    const oud = basis, i = await zoekLink().catch(() => null);
+    if (i) gebruik(i);
+    return basis !== oud;
+  }
+  async function haalApp(u) {
+    const stop = new AbortController(), klok = setTimeout(() => stop.abort(), 12000);
+    try { const r = await echteFetch(u + "/", { cache: "no-store", signal: stop.signal }); if (!r.ok) return null; const h = await r.text(); return h.includes("AutoSniper") ? h : null; }
+    catch { return null; } finally { clearTimeout(klok); }
+  }
+  async function start() {
+    toon("<h1>AutoSniper</h1><p>Verbinden met je laptop…</p>");
+    let html = basis ? await haalApp(basis) : null;
+    if (!html) {
+      let i;
+      try { i = await zoekLink(); } catch { return vraagSleutel("Deze sleutel klopt niet meer. Stuur /app naar je bot voor de nieuwe."); }
+      if (i) { gebruik(i); html = await haalApp(i.url); }
+    }
+    if (!html) {
+      toon('<h1>Je laptop is niet bereikbaar</h1><p>Kijk of hij aanstaat, internet heeft en of het zwarte venster van de scanner open is. Net opnieuw gestart? Wacht dan een paar minuten.</p><button id="weer">Opnieuw proberen</button>');
+      return op("weer", start);
+    }
+    window.fetch = async (wat, opties) => {
+      if (typeof wat !== "string" || !wat.startsWith("/")) return echteFetch(wat, opties);
+      try { return await echteFetch(basis + wat, opties); }
+      catch (fout) { if (await vernieuw()) return echteFetch(basis + wat, opties); throw fout; }
+    };
+    html = html.replace(/<link rel="manifest"[^>]*>/, "").replace(/href="\/(icon[^"]*)"/g, 'href="icon-180.png"')
+      .replace("<head>", '<head><meta name="robots" content="noindex"><meta name="referrer" content="no-referrer">');
+    document.open(); document.write(html); document.close();
+  }
+  function vraagSleutel(tekst) {
+    toon(`<h1>Plak je sleutel</h1><p>${tekst}</p><input id="s" autocomplete="off" autocapitalize="off" aria-label="Sleutel"><button id="ok">Openen</button>`);
+    op("ok", () => {
+      const v = document.getElementById("s").value.trim(), m = v.match(/k=([\w-]{20,})/) || v.match(/^([\w-]{20,})$/);
+      if (!m) return; sleutel = m[1]; bewaar("as_sleutel", sleutel); start();
+    });
+  }
+  function installeer() {
+    toon('<h1>Zet AutoSniper op je beginscherm</h1><ol><li>Tik op <b>Kopieer sleutel</b>.</li><li>Tik in Safari op de deelknop en kies <b>Zet op beginscherm</b>.</li><li>Open de app met het nieuwe icoon. Vraagt hij om een sleutel, plak die dan één keer.</li></ol><button id="kop">Kopieer sleutel</button><button id="toch" class="stil">Hier openen</button>');
+    op("kop", () => { const k = document.getElementById("kop"); navigator.clipboard.writeText(sleutel).then(() => { k.textContent = "Gekopieerd"; }, () => { prompt("Kopieer deze sleutel", sleutel); }); });
+    op("toch", start);
+  }
+  if (!sleutel) vraagSleutel("Je vindt hem in Telegram: stuur /app naar je bot.");
+  else if (!app && uitHash) installeer();
+  else start();
+})();
+</script>
+</body>
+</html>
